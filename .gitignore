@@ -447,3 +447,6 @@ override.tf.json
 
 
 # uSync
+
+# .NET local-only secrets / dev settings
+appsettings.Development.json
