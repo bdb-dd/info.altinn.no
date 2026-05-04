@@ -428,6 +428,12 @@ specs
 # Wrangler
 .wrangler
 .wrangler/
+.dev.vars
+.dev.vars.*
+
+# Playwright
+playwright-report/
+test-results/
 CLAUDE.md
 .claude/
 
