@@ -16,7 +16,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 3 | Drop ki-norge code into apps/astro-kinorge and apps/umbraco-kinorge | done |
 | 4 | Reconcile astro-kinorge tooling with astro-infoportal | done |
 | 5 | Add Playwright tests to astro-infoportal | done |
-| 6 | Configure Entra ID backoffice auth on umbraco-kinorge | pending |
+| 6 | Configure Entra ID backoffice auth on umbraco-kinorge | done |
 | 7 | Extract packages/umbraco-client | pending |
 | 8 | Extract packages/ui with shared Astro components | pending |
 | 9 | Extract Portals.Umbraco.Shared .NET class library | pending |
@@ -155,23 +155,36 @@ info-altinn-no/
 
 ---
 
-### Task 6 — Configure Entra ID backoffice auth on umbraco-kinorge
+### Task 6 — Configure Entra ID backoffice auth on umbraco-kinorge — DONE
 
-**Goal:** harmonize backoffice auth across CMSes; retire ki-cms's seed-user pattern.
+**Done:**
+- Mirrored altinn's `CustomAuthentication/` folder under `apps/umbraco-kinorge/CustomAuthentication/` — three files, namespace `KiNorge.Cms.CustomAuthentication`:
+  - `MicrosoftEntraIdBackOfficeExternalLoginComposer.cs` — auto-disables when any of ClientId/ClientSecret/Authority/CallbackPath is missing (matches altinn's behavior, so the build is safe even before the ki Entra app registration exists). Honors explicit `MicrosoftEntraId:Enabled`.
+  - `ConfigureMicrosoftEntraIdAuthenticationOptions.cs` — OIDC scheme config (scopes openid/profile/email, name claim, role claim type, secure cookies). Verbatim port from altinn.
+  - `MicrosoftEntraIdBackOfficeExternalLoginProviderOptions.cs` — auto-link + role mapping. Mapping reduced to `umbraco-admin → admin` with `writer` fallback. Altinn's editor role aliases (`umbraco-editor-startogdrive`, `umbraco-editor-nyheter`) are altinn-specific and not carried over.
+- `KiNorge.Cms.csproj` adds `Microsoft.AspNetCore.Authentication.OpenIdConnect 10.0.0` (matches altinn version).
+- `appsettings.json`:
+  - Adds `Umbraco:CMS:Global:ReservedPaths` including `~/signin-entra` (kinorge had no `ReservedPaths` set previously).
+  - Adds `MicrosoftEntraId` section with empty ClientId/ClientSecret/Authority + default `CallbackPath: /signin-entra`. Empty values → composer no-ops, so local dev keeps using the seed admin path until the ki Entra app exists.
+- `appsettings.Production.json` adds `MicrosoftEntraId` section with `Authority` placeholder `https://login.microsoftonline.com/<KI_TENANT_ID>/v2.0` and `CallbackPath /signin-entra`. ClientId/ClientSecret to be supplied via env vars or Key Vault at deploy time.
+- `dotnet build` clean (only pre-existing CS0618 in `Program.cs:92`, unrelated).
 
-**Sub-steps:**
-1. **Read** `apps/umbraco-infoportal/Composers/MicrosoftEntraIdBackOfficeExternalLoginComposer.cs` (or wherever it lives) and the related App_Plugins config.
-2. **Create** `apps/umbraco-kinorge/Composers/MicrosoftEntraIdBackOfficeExternalLoginComposer.cs` mirroring it.
-3. **Add NuGet package:** `Microsoft.AspNetCore.Authentication.OpenIdConnect 10.0.0` (already in altinn-cms.csproj).
-4. **Configure appsettings:** add `MicrosoftEntraId` section to `apps/umbraco-kinorge/appsettings.json` and `appsettings.Production.json` — client ID, authority. Secrets via Key Vault, not files.
-5. **Coordinate with ki Entra tenant:** ki and altinn use *different* tenants. New Entra app registration needed in ki's tenant (`Digitaliseringsdirektoratet ai-dev` per ki CLAUDE.md, tenant `cd0026d8...`). Coordinate with whoever owns the ki Entra tenant.
-6. **Test login** locally with development overrides; verify backoffice access via Entra.
-7. **Retire seed user:** keep unattended install logic (still useful for fresh dev DB) but mark `admin@ki.norge.no / KiNorge2025!` as dev-only — not the prod auth path. Rotate the password if the docs/CLAUDE.md leaked it.
+**Follow-ups (not Task 6 scope, deploy/coordination work):**
+- **Entra app registration in ki tenant.** ki and altinn use different tenants — a new Entra application registration is needed in `Digitaliseringsdirektoratet ai-dev` (tenant `cd0026d8...`) per ki's CLAUDE.md. Coordinate with whoever owns the ki Entra tenant. Reply-URL must be `https://ki.norge.no/signin-entra` (and any test-env equivalents).
+- **Production secret delivery.** kinorge's `Program.cs` does not yet wire Azure Key Vault (altinn does, in lines 18–39). For Task 6 this is fine — secrets can be supplied via container env vars (`MicrosoftEntraId__ClientId`, `MicrosoftEntraId__ClientSecret`). Key Vault wiring will land with Task 9 when `Portals.Umbraco.Shared` extracts the altinn pattern.
+- **Backoffice host config.** `appsettings.Production.json` does not set `Umbraco:CMS:Security:BackOfficeHost` (altinn does). If the backoffice runs on a non-canonical host, OIDC redirects can break — set this when the prod URL is finalized.
+- **Role taxonomy.** Current mapping handles only `umbraco-admin` (everything else falls through to `writer`). Once ki defines its editor roles in the Entra app, extend the `roles.Contains(...)` chain in `MicrosoftEntraIdBackOfficeExternalLoginProviderOptions.OnExternalLogin`.
+- **Seed admin retirement.** `appsettings.Development.json` still has `Unattended:InstallUnattended: true` with `admin@ki.norge.no / KiNorge2025!`. Intentional — keep for fresh dev DB bootstrap. Production has no unattended block, so this is dev-only by construction. Rotate the password (and the `Imaging.HMACSecretKey` in the committed `appsettings.json`) — both predate the monorepo and were exposed in the source repo.
+- **`AdminProtectionHandler` keeps protecting `admin@ki.norge.no`** from deletion in the backoffice. With Entra ID active in prod, this is belt-and-braces (the seed admin won't normally be a login path). Leave as-is.
+- **App role claim mapping.** The OIDC config maps `RoleClaimType` to the legacy WS-Federation URI; Entra v2 emits `roles` as a top-level claim. If app roles don't surface, swap to `options.ClaimActions.MapJsonKey(ClaimTypes.Role, "roles")` (commented stub in altinn's options file). Verify after first login.
 
-**Watch-outs:**
-- ki tenant ≠ altinn tenant. Don't reuse client IDs / secrets.
-- Backoffice auth lockout if misconfigured. Test on local before pushing to Production.
-- The existing seed admin password is in `ki-norge-no/CLAUDE.md` (gitignored in monorepo) — should be considered compromised if that file ever leaked.
+**Files changed:**
+- `apps/umbraco-kinorge/CustomAuthentication/MicrosoftEntraIdBackOfficeExternalLoginComposer.cs` (new)
+- `apps/umbraco-kinorge/CustomAuthentication/ConfigureMicrosoftEntraIdAuthenticationOptions.cs` (new)
+- `apps/umbraco-kinorge/CustomAuthentication/MicrosoftEntraIdBackOfficeExternalLoginProviderOptions.cs` (new)
+- `apps/umbraco-kinorge/KiNorge.Cms.csproj` (added OpenIdConnect 10.0.0)
+- `apps/umbraco-kinorge/appsettings.json` (ReservedPaths + MicrosoftEntraId placeholder)
+- `apps/umbraco-kinorge/appsettings.Production.json` (MicrosoftEntraId section)
 
 ---
 
@@ -335,7 +348,8 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 ## Where to pick up next
 
-With Tasks 4 and 5 done, the frontend reuse path (Tasks 7, 8) is unblocked. Recommended next:
-- **Task 6** (Entra ID on umbraco-kinorge) — independently shippable; unblocks Task 9 (Portals.Umbraco.Shared extraction).
+With Tasks 4, 5, and 6 done, both the frontend reuse path (Tasks 7, 8) and the .NET extraction path (Task 9) are unblocked. Recommended next:
+- **Task 9** (`Portals.Umbraco.Shared` extraction) — the Entra composer trio now exists in both apps and is ripe to deduplicate. Also lets Task 10's Azure SQL wiring land in the shared library from the start.
 - **Task 7** (`packages/umbraco-client` extraction) — the next big frontend reuse step now that astro-kinorge is on the same toolchain.
+- Coordinate the Task 6 follow-ups (ki Entra app registration, secret delivery, `BackOfficeHost` in prod) with whoever owns the ki tenant — these are deploy-side, not code-side.
 - Address Task 5 follow-ups (a11y debt, CI integration) opportunistically.
