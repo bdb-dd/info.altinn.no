@@ -14,7 +14,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 1 | Convert ki-cms programmatic schema to uSync export | done |
 | 2 | Reshape info-altinn into a pnpm workspace | done |
 | 3 | Drop ki-norge code into apps/astro-kinorge and apps/umbraco-kinorge | done |
-| 4 | Reconcile astro-kinorge tooling with astro-infoportal | pending |
+| 4 | Reconcile astro-kinorge tooling with astro-infoportal | done |
 | 5 | Add Playwright tests to astro-infoportal | pending |
 | 6 | Configure Entra ID backoffice auth on umbraco-kinorge | pending |
 | 7 | Extract packages/umbraco-client | pending |
@@ -31,7 +31,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 info-altinn-no/
 ├── apps/
 │   ├── astro-infoportal/    Altinn frontend  — Astro 6.1.9, @astrojs/cloudflare, Biome, Storybook
-│   ├── astro-kinorge/       KI frontend       — Astro 5.16.12, @astrojs/node, Deno, Playwright (not yet reconciled)
+│   ├── astro-kinorge/       KI frontend       — Astro 6.1.9, @astrojs/cloudflare, Biome, Playwright
 │   ├── umbraco-infoportal/  Altinn CMS        — .NET 10, Umbraco 17.3.4, uSync 17.0.4, Elasticsearch, Entra ID
 │   └── umbraco-kinorge/     KI CMS            — .NET 10, Umbraco 17.3.5, uSync 17.0.4, headless preview, no search
 ├── Adapters/
@@ -86,7 +86,6 @@ info-altinn-no/
 | `umbraco-infoportal.csproj` filename / `<RootNamespace>umbraco_infoportal</RootNamespace>` | Renaming touches every C# `using` statement |
 | `umbraco-kinorge/KiNorge.Cms.csproj` filename / namespaces | Same — leave alone |
 | `astro-infoportal` package.json `name` | Cloudflare Worker identifier; renaming forces deploy-side rename |
-| `ki-norge-frontend` package.json `name` (in astro-kinorge) | Same Cloudflare-name concern; will rename in Task 4 if needed |
 | `Adapters/Infoportal.Adapters.Elasticsearch/` location at repo root | Revisit during Task 9 when extracting `Portals.Umbraco.Shared` |
 | `apps/umbraco-kinorge/Composers/ContentSeeder.cs.disabled` | Parked; revisit when shared dev DB is in place — likely delete |
 | `apps/umbraco-kinorge/uSync/v17/Languages/en-us.config` | Should be `nb-no` eventually; not blocking |
@@ -102,33 +101,27 @@ info-altinn-no/
 
 ## Tasks 4–11 — detailed
 
-### Task 4 — Reconcile astro-kinorge tooling with astro-infoportal
+### Task 4 — Reconcile astro-kinorge tooling with astro-infoportal — DONE
 
-**Goal:** make astro-kinorge build, run, and deploy on the same toolchain as astro-infoportal.
+**Done:**
+- Astro 5.16.12 → 6.1.9, @astrojs/react 4 → 5, react 19.2.3 → 19.2.5.
+- `@astrojs/node` → `@astrojs/cloudflare ^13.2.1`. `astro.config.mjs` mirrors astro-infoportal (route excludes, Vite client fix, manualChunks).
+- Deleted `deno.json`, `deno.lock`, `Dockerfile`, `.dockerignore`, `wrangler.toml`.
+- New `wrangler.jsonc` with `test` (`test-ki.norge.no`) and `prod` (`ki.norge.no`) env slots; Worker names `astro-kinorge-test` / `astro-kinorge-prod`.
+- package.json renamed `ki-norge-frontend` → `astro-kinorge`. Scripts: `build`, `dev`, `preview`, `clean`, `wrangler`, `test:e2e*`. Added Biome, wrangler, typescript devDeps.
+- `biome.json` copied from astro-infoportal.
+- Designsystemet 1.11.0 → 1.13.3.
+- Env access in `middleware.ts`, `lib/umbraco.ts`, `pages/api/purge-cache.ts` migrated from `process.env || import.meta.env` to `import { env } from 'cloudflare:workers'`. `pages/api/health.ts` keeps `import.meta.env` for build-time vars (`BUILD_SHA`, `BUILD_DATE`).
+- `playwright.config.cjs` webServer command `deno task dev` → `pnpm dev`.
+- `.gitignore` adds `.dev.vars`, `playwright-report/`, `test-results/`.
+- Visual snapshots regenerated — 66/66 passed across chromium, firefox, webkit, chromium-dark, mobile-chrome, mobile-safari (dark-mode tests skipped, see follow-up).
 
-**Sub-steps:**
-1. **Bump Astro** in `apps/astro-kinorge/package.json`: `astro` 5.16.12 → 6.1.9. Run codemods if Astro publishes any; spot-check breaking changes (route handling, content collections, integration API).
-2. **Swap adapter:** remove `@astrojs/node`, add `@astrojs/cloudflare ^13.2.1`. Update `astro.config.mjs` to import `@astrojs/cloudflare` and configure for Workers.
-3. **Drop Deno entirely:** delete `deno.json`, `deno.lock`. Remove any `deno task ...` references.
-4. **Drop the Docker path:** delete `apps/astro-kinorge/Dockerfile` and `apps/astro-kinorge/.dockerignore` (Cloudflare Workers, no container).
-5. **Convert `wrangler.toml` → `wrangler.jsonc`** with multi-env slots. Mirror `apps/astro-infoportal/wrangler.jsonc` structure (env slots: at22, at23, tt02, prod for altinn — for ki, define ki-prod and any test envs that exist; keep current Cloudflare Worker name `ki-norge-frontend` unless renaming is intended).
-6. **Add scripts** to `apps/astro-kinorge/package.json` matching astro-infoportal: `build`, `dev`, `preview`, `clean`, `wrangler`. Drop `astro` from dependencies and put it in devDependencies if astro-infoportal does the same (check first).
-7. **Add Biome** to astro-kinorge: copy `apps/astro-infoportal/biome.json` to `apps/astro-kinorge/biome.json`, add `@biomejs/biome` devDependency.
-8. **Align Designsystemet:** bump `@digdir/designsystemet-css` and `@digdir/designsystemet-react` from 1.11.0 → 1.13.3. Resolve any visual regressions.
-9. **Verify build:** `pnpm install`, `pnpm --filter ki-norge-frontend build` (or new name if renamed), confirm Cloudflare-targeted output in `dist/`.
-10. **Deploy story:** confirm a new Cloudflare Worker (or env in existing worker) for ki-prod. Decide DNS/routing later — not blocking for code merge.
-
-**Watch-outs:**
-- Astro 5 → 6 is a major bump. Test all routes locally before merging. Especially: dynamic routes (`artikler/[slug]`, `veiledning/[guide]/[step]`), API routes (`api/health`, `api/purge-cache`), middleware behavior.
-- Cloudflare adapter has no `node:*` API access without compat flags. Audit `src/middleware.ts` and any `lib/` code for Node-only APIs.
-- ki currently deploys to Azure Container Apps via Docker. Cloudflare migration is a real deploy change — coordinate with whoever owns the ki domain (Kenneth Helland for `norge.no` per ki-norge-no/CLAUDE.md).
-- Visual snapshot baselines (`tests/visual.spec.ts-snapshots/`) may need regeneration after the bump.
-
-**Verification command:**
-```bash
-pnpm --filter ki-norge-frontend build
-# expect: dist/_worker.js (Cloudflare format), no dist/server/entry.mjs (Node format)
-```
+**Follow-ups (not Task 4 scope):**
+- Dark-mode visual tests in `tests/visual.spec.ts` (`Dark mode > homepage in dark mode`, `header in dark mode`) fail because no app code reads `localStorage.theme` and toggles `data-ds-color-mode`. Pre-existing app/test gap.
+- `wrangler.jsonc` test-env URLs use the prod CMS as a placeholder — there is no separate test CMS yet. Update when one exists.
+- Per-env secrets must be set via `wrangler secret put` before deploy: `CLOUDFLARE_PURGE_TOKEN`, `PURGE_SECRET`, `UMBRACO_API_KEY`, `ADMIN_SECRET`, `CLOUDFLARE_ZONE_ID`.
+- Local dev needs `apps/astro-kinorge/.dev.vars` (gitignored). Template: `UMBRACO_URL`, `UMBRACO_PUBLIC_URL`, `LAUNCH_MODE`.
+- DNS / Worker route setup for `ki.norge.no` and `test-ki.norge.no` is a deploy-side change — coordinate with whoever owns the ki domain.
 
 ---
 
@@ -300,7 +293,7 @@ pnpm install
 
 # Frontend builds
 pnpm --filter astro-infoportal build
-pnpm --filter ki-norge-frontend build   # name may change in Task 4
+pnpm --filter astro-kinorge build
 
 # CMS builds (dotnet, not pnpm)
 cd apps/umbraco-infoportal && dotnet build && cd ../..
@@ -320,16 +313,19 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 - Workspace marker commit (post-Task-3): `0c8f807` (after appsettings.Development.json scrub-amend)
 - uSync version pinned across both CMSes: `17.0.4`
-- Astro versions: altinn `6.1.9`, ki `5.16.12` (target after Task 4: `6.1.9` for both)
+- Astro: both on `6.1.9`
 - .NET / Umbraco: both on `.NET 10`, Umbraco `17.3.4` (altinn) / `17.3.5` (ki)
-- Designsystemet: altinn `1.13.3`, ki `1.11.0` (target after Task 4: `1.13.3`)
+- Designsystemet: both on `1.13.3`
 - pnpm pinned: `9.15.4` (in root `package.json` `packageManager` field)
-- ki Cloudflare Worker name (current): `ki-norge-frontend` (in `apps/astro-kinorge/wrangler.toml`)
-- altinn Cloudflare Worker names: `astro-infoportal`, `astro-infoportal-at22`, `astro-infoportal-at23`, `astro-infoportal-tt02`, `astro-infoportal-prod` (in `apps/astro-infoportal/wrangler.jsonc`)
+- ki Cloudflare Worker names: `astro-kinorge-test`, `astro-kinorge-prod` (in `apps/astro-kinorge/wrangler.jsonc`)
+- altinn Cloudflare Worker names: `astro-infoportal-at22`, `astro-infoportal-at23`, `astro-infoportal-tt02`, `astro-infoportal-prod` (in `apps/astro-infoportal/wrangler.jsonc`)
 - ki Azure resources (per `ki-norge-no/CLAUDE.md`): subscription `Altinn-Portaler-Test (fdc58270...)`, tenant `Digitaliseringsdirektoratet ai-dev (cd0026d8...)`, RG `ki-norge`, registry `kinorgeacr.azurecr.io`, env `ki-norge-no-env`
 
 ---
 
 ## Where to pick up next
 
-Recommend starting with **Task 4** (reconcile astro-kinorge tooling) — it unblocks Tasks 7 and 8 and is the highest-friction remaining frontend work. Task 6 (Entra ID on umbraco-kinorge) is independently shippable and can run in parallel if a second engineer / context is available.
+With Task 4 done, the frontend reuse path (Tasks 7, 8) is unblocked. Recommended next:
+- **Task 5** (Playwright on astro-infoportal) — small, independent, gives test parity across both frontends.
+- **Task 6** (Entra ID on umbraco-kinorge) — independently shippable; unblocks Task 9 (Portals.Umbraco.Shared extraction).
+- **Task 7** (`packages/umbraco-client` extraction) — the next big frontend reuse step now that astro-kinorge is on the same toolchain.
