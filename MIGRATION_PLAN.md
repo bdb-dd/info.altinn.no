@@ -19,7 +19,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 6 | Configure Entra ID backoffice auth on umbraco-kinorge | done |
 | 7 | Extract packages/umbraco-client | done |
 | 8 | Extract packages/ui with shared Astro components | pending |
-| 9 | Extract Portals.Umbraco.Shared .NET class library | pending |
+| 9 | Extract Portals.Umbraco.Shared .NET class library | done |
 | 10 | Migrate umbraco-infoportal from SQLite to Azure SQL | pending |
 | 11 | Migrate umbraco-kinorge from SQLite to Azure SQL | pending |
 
@@ -34,8 +34,9 @@ info-altinn-no/
 │   ├── astro-kinorge/       KI frontend       — Astro 6.1.9, @astrojs/cloudflare, Biome, Playwright
 │   ├── umbraco-infoportal/  Altinn CMS        — .NET 10, Umbraco 17.3.4, uSync 17.0.4, Elasticsearch, Entra ID
 │   └── umbraco-kinorge/     KI CMS            — .NET 10, Umbraco 17.3.5, uSync 17.0.4, headless preview, no search
-├── Adapters/
-│   └── Infoportal.Adapters.Elasticsearch/    .NET class library — Altinn-only currently
+├── dotnet/
+│   ├── Infoportal.Adapters.Elasticsearch/    .NET class library — Altinn-only currently
+│   └── Portals.Umbraco.Shared/               .NET class library — Entra ID auth + Azure Blob composer (both CMSes)
 ├── infrastructure/          Bicep/Terraform — altinn-portaler-prod, altinn-portaler-test, elastic-cloud-org, modules
 ├── syncroot/                K8s/Kustomize for Elasticsearch — at22, at23, tt02, prod, base
 ├── docker-compose.yml       umbraco-infoportal local dev
@@ -247,29 +248,62 @@ info-altinn-no/
 
 ---
 
-### Task 9 — Extract `Portals.Umbraco.Shared` .NET class library
+### Task 9 — Extract `Portals.Umbraco.Shared` .NET class library — DONE
 
-**Goal:** shared .NET code for both CMSes — Entra ID composer, Azure SQL config, Azure Blob media, headless preview, instance guard. Litestream pattern is dropped (obsolete once on Azure SQL).
+**Done:**
+- `dotnet/Portals.Umbraco.Shared/Portals.Umbraco.Shared.csproj` — .NET 10 class library targeting `Microsoft.NET.Sdk` (not `.Web`). PackageRefs: `Umbraco.Cms.Api.Management 17.3.4`, `Umbraco.StorageProviders.AzureBlob 17.0.0`, `Umbraco.StorageProviders.AzureBlob.ImageSharp 17.0.0`, `Microsoft.AspNetCore.Authentication.OpenIdConnect 10.0.0`, `Azure.Identity 1.21.0`. Pinned to 17.3.4 (lower of altinn 17.3.4 / kinorge 17.3.5) and `Umbraco.Cms.Api.Management` is the package that exposes `IUmbracoBuilder`, `IComposer`, `BackOfficeAuthenticationBuilder`, `BackOfficeExternalLoginProviderOptions`, `AddBackOfficeExternalLogins` (transitively brings `Umbraco.Cms.Core`).
+- **RootNamespace = `Portals.Shared`, AssemblyName = `Portals.Umbraco.Shared`.** Namespace deliberately drops the `Umbraco` segment to avoid `Portals.Umbraco.X` shadowing the real `Umbraco.X` namespaces inside the lib's own files. Project filename and MSBuild assembly name preserved per plan.
+- **Entra trio extracted** to `dotnet/Portals.Umbraco.Shared/CustomAuthentication/` (namespace `Portals.Shared.CustomAuthentication`):
+  - `MicrosoftEntraIdBackOfficeExternalLoginComposer.cs` — auto-disables when ClientId/Secret/Authority/CallbackPath are missing (preserves Task 6 behavior); honors explicit `MicrosoftEntraId:Enabled`.
+  - `ConfigureMicrosoftEntraIdAuthenticationOptions.cs` — verbatim port of OIDC scheme config.
+  - `MicrosoftEntraIdBackOfficeExternalLoginProviderOptions.cs` — **role mapping is now config-driven**. Reads `MicrosoftEntraId:RoleMappings` (array of `{ EntraRole, UmbracoGroup }`) and `MicrosoftEntraId:DefaultUmbracoGroup` (fallback). The previous hard-coded mappings live in each app's `appsettings.json` instead. This is the only behavior change from Task 6's per-app duplicates.
+- **`AzureBlobFileSystemComposer`** extracted to `dotnet/Portals.Umbraco.Shared/Composers/` (namespace `Portals.Shared.Composers`). **New gate:** auto-disables when `Umbraco:Storage:AzureBlob:Media:ConnectionString` is missing. Required because the composer is now auto-discovered in both CMSes — without the gate, kinorge (no Azure Blob config) would crash at boot. Altinn deploys with `Umbraco__Storage__AzureBlob__Media__ConnectionString` env var (per `infrastructure/altinn-portaler-test/infoportal-media-sa-at22/README.md`), so the gate is satisfied there.
+- **Old files deleted via git rm:**
+  - `apps/umbraco-infoportal/CustomAuthentication/{Composer,ConfigureOptions,ProviderOptions}.cs`
+  - `apps/umbraco-infoportal/AzureBlobFileSystemComposer.cs`
+  - `apps/umbraco-kinorge/CustomAuthentication/{Composer,ConfigureOptions,ProviderOptions}.cs`
+- **`Adapters/` moved to `dotnet/Infoportal.Adapters.Elasticsearch/`** for colocation (plan recommendation #5). Updated:
+  - `apps/umbraco-infoportal/umbraco-infoportal.csproj` ProjectReference path
+  - `apps/umbraco-infoportal/umbraco-infoportal.sln` — solution folder renamed `Adapters` → `dotnet`, project path updated, `Portals.Umbraco.Shared` added as a sibling project
+- **ProjectReference wired** in both apps:
+  - `apps/umbraco-infoportal/umbraco-infoportal.csproj` → `..\..\dotnet\Portals.Umbraco.Shared\Portals.Umbraco.Shared.csproj`
+  - `apps/umbraco-kinorge/KiNorge.Cms.csproj` → same
+- **Role mappings declared per-app** in `appsettings.json`:
+  - altinn: `umbraco-admin → admin`, `umbraco-editor-startogdrive → editorStarteOgDrive`, `umbraco-editor-nyheter → editorNyheter`, default `writer`
+  - kinorge: `umbraco-admin → admin`, default `writer` (unchanged from Task 6)
+- `dotnet build` clean for both `apps/umbraco-infoportal` and `apps/umbraco-kinorge`. Only pre-existing `CS0618` in kinorge `Program.cs:92` (Task 6 carryover) remains. Vulnerability warnings (NU1902/NU1903 on transitive `MailKit` and `System.Security.Cryptography.Xml`) come from Umbraco's own deps and are not introduced by this work.
 
-**Sub-steps:**
-1. **Create** `dotnet/Portals.Umbraco.Shared/` directory with `Portals.Umbraco.Shared.csproj` (.NET 10 class library).
-2. **Move from umbraco-infoportal:**
-   - `MicrosoftEntraIdBackOfficeExternalLoginComposer.cs` (after Task 6 has it duplicated in both apps)
-   - Azure SQL connection-string + Key Vault wiring
-   - Azure Blob media filesystem composer
-3. **Move from umbraco-kinorge:**
-   - `HeadlessPreviewUrlProvider.cs`
-   - `Composers/SandkasseSingleInstanceHandler.cs` — single-instance guard pattern (may be unnecessary on Azure SQL; evaluate)
-4. **Add ProjectReference** in both csprojs:
-   - `apps/umbraco-infoportal/umbraco-infoportal.csproj`
-   - `apps/umbraco-kinorge/KiNorge.Cms.csproj`
-5. **Decide on Adapters:** `Adapters/Infoportal.Adapters.Elasticsearch/` is currently at repo root and Altinn-only. Either move under `dotnet/` for consistency, or keep at root. **Recommendation:** move to `dotnet/Infoportal.Adapters.Elasticsearch/` so all .NET libraries are colocated.
-6. **Build verification:** both CMSes build; backoffice login works locally.
+**Conscious deferrals (not extracted):**
+- **`HeadlessPreviewUrlProvider.cs` (kinorge):** stayed in `apps/umbraco-kinorge/Composers/`. Depends on `Kjac.HeadlessPreview` 3.0.0; pulling that into the shared lib would force altinn to take the dependency transitively even though altinn doesn't use headless preview. The right home is a separate sub-csproj `dotnet/Portals.Umbraco.Shared.HeadlessPreview/` (or similar) only consumed by kinorge — not worth scaffolding until altinn shows interest.
+- **`SandkasseSingleInstanceHandler.cs` (kinorge):** stayed in `apps/umbraco-kinorge/Composers/`. Hard-coded to the kinorge content type alias `sandkasse`; not generic. Plan itself flags it as "may be unnecessary on Azure SQL" — likely deletable after Task 11.
+- **Azure SQL connection-string + Key Vault wiring:** plan listed this for extraction, but neither CMS has Azure SQL wiring yet. Will land naturally in Task 10 (altinn first, in the shared lib from the start).
 
-**Watch-outs:**
-- Composer registration order matters — verify the shared composers don't conflict with app-specific ones.
-- Azure SQL config will be brand-new in this lib (neither app has it yet); design with Task 10 in mind.
-- ProjectReference paths will be `..\..\dotnet\Portals.Umbraco.Shared\Portals.Umbraco.Shared.csproj` from each app's csproj.
+**Behavior changes (small, intentional):**
+- Role mapping is now config-driven instead of hard-coded. Existing behavior preserved verbatim via the new `appsettings.json` entries.
+- `AzureBlobFileSystemComposer` now no-ops when `Umbraco:Storage:AzureBlob:Media:ConnectionString` is empty. Altinn keeps current behavior (env var sets it). Kinorge gains the composer in its assembly graph but it's inert without config.
+- Both CMSes now have access to the `Umbraco.StorageProviders.AzureBlob` schema via the shared lib's transitive deps. Kinorge's `appsettings-schema.json` was regenerated by the build to include those refs — cosmetic.
+
+**Follow-ups (not Task 9 scope):**
+- Altinn's `apps/umbraco-infoportal/Program.cs` still calls `.AddAzureBlobMediaFileSystem()` and `.AddAzureBlobImageSharpCache()` inline (lines 46–47). The auto-discovered shared composer now also registers them when config is present — pre-existing double-registration (was the case in Task 6 as well). Decide later whether to drop the inline calls in Program.cs and rely solely on the shared composer.
+- Kinorge `appsettings.Production.json` still has `MicrosoftEntraId` without `RoleMappings`/`DefaultUmbracoGroup`. Production inherits from `appsettings.json` (which has them), so this is fine — but if/when prod-specific role taxonomies emerge, override there.
+- The shared lib's role-mapping config schema is convention-only — there's no JSON schema entry for it. If we want IntelliSense in `appsettings.json`, add a small schema fragment.
+- **Azure Key Vault wiring** — altinn's Program.cs has the `KeyVaultOptions` + `AddAzureKeyVault` block (lines 15–39). Kinorge does not. When Task 10/11 lands, hoist this into the shared lib (or a sub-helper) so both CMSes resolve secrets the same way.
+- **`Portals.Umbraco.Shared.HeadlessPreview` sub-csproj** when/if altinn adopts headless preview — see deferral above.
+- **Composer auto-discovery vs explicit registration:** Umbraco's `AddComposers()` scans referenced assemblies for `IComposer` implementations. Both shared composers in this lib are auto-discovered by both apps. Explicit opt-in is possible via `[ComposeAfter]`/`[ComposeBefore]` if ordering becomes an issue — none observed yet.
+
+**Files changed:**
+- `dotnet/Portals.Umbraco.Shared/Portals.Umbraco.Shared.csproj` (new)
+- `dotnet/Portals.Umbraco.Shared/CustomAuthentication/{Composer,ConfigureOptions,ProviderOptions}.cs` (new, namespace `Portals.Shared.CustomAuthentication`)
+- `dotnet/Portals.Umbraco.Shared/Composers/AzureBlobFileSystemComposer.cs` (new, namespace `Portals.Shared.Composers`)
+- `dotnet/Infoportal.Adapters.Elasticsearch/**` (renamed from `Adapters/**`)
+- `apps/umbraco-infoportal/umbraco-infoportal.csproj` (Adapters path, +Portals.Umbraco.Shared ProjectReference)
+- `apps/umbraco-infoportal/umbraco-infoportal.sln` (folder rename, project paths)
+- `apps/umbraco-infoportal/appsettings.json` (+`MicrosoftEntraId.RoleMappings` + `DefaultUmbracoGroup`)
+- `apps/umbraco-kinorge/KiNorge.Cms.csproj` (+Portals.Umbraco.Shared ProjectReference)
+- `apps/umbraco-kinorge/appsettings.json` (+`RoleMappings` + `DefaultUmbracoGroup`)
+- `apps/umbraco-infoportal/AzureBlobFileSystemComposer.cs` (deleted)
+- `apps/umbraco-infoportal/CustomAuthentication/{Composer,ConfigureOptions,ProviderOptions}.cs` (deleted)
+- `apps/umbraco-kinorge/CustomAuthentication/{Composer,ConfigureOptions,ProviderOptions}.cs` (deleted)
 
 ---
 
@@ -315,7 +349,7 @@ Task 2 (done) ─┼─→ Task 3 (done) ─┬─→ Task 4 ─┬─→ Task 7
                                   │
                                   ├─→ Task 5  (independent of 4 but works best after)
                                   │
-                                  └─→ Task 6 ─→ Task 9 ─┬─→ Task 10 ─→ Task 11
+                                  └─→ Task 6 (done) ─→ Task 9 (done) ─┬─→ Task 10 ─→ Task 11
                                                        │
                                                        └─→ (CMS reuse complete)
 ```
@@ -364,8 +398,8 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 ## Where to pick up next
 
-With Tasks 4–7 done, frontend reuse has its first shared package and the .NET extraction path (Task 9) is also unblocked. Recommended next:
-- **Task 8** (`packages/ui` extraction) — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives). Now the easiest big win since the workspace + package pattern is proven by Task 7.
-- **Task 9** (`Portals.Umbraco.Shared` extraction) — the Entra composer trio now exists in both apps and is ripe to deduplicate. Also lets Task 10's Azure SQL wiring land in the shared library from the start.
+With Tasks 4–7 and 9 done, both frontend and .NET reuse have shared packages and the Azure SQL path (Task 10) is unblocked — the shared lib is the natural home for SQL connection-string + Key Vault wiring. Recommended next:
+- **Task 8** (`packages/ui` extraction) — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives). The workspace + package pattern is proven by Task 7.
+- **Task 10** (Azure SQL on altinn-cms) — land the connection-string + Key Vault helpers in `Portals.Umbraco.Shared` from the start so Task 11 (kinorge) is just config. Hoist altinn's existing Key Vault wiring out of `Program.cs` while you're there.
 - Coordinate the Task 6 follow-ups (ki Entra app registration, secret delivery, `BackOfficeHost` in prod) with whoever owns the ki tenant — these are deploy-side, not code-side.
 - Address Task 5 follow-ups (a11y debt, CI integration) opportunistically.
