@@ -17,7 +17,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 4 | Reconcile astro-kinorge tooling with astro-infoportal | done |
 | 5 | Add Playwright tests to astro-infoportal | done |
 | 6 | Configure Entra ID backoffice auth on umbraco-kinorge | done |
-| 7 | Extract packages/umbraco-client | pending |
+| 7 | Extract packages/umbraco-client | done |
 | 8 | Extract packages/ui with shared Astro components | pending |
 | 9 | Extract Portals.Umbraco.Shared .NET class library | pending |
 | 10 | Migrate umbraco-infoportal from SQLite to Azure SQL | pending |
@@ -188,25 +188,41 @@ info-altinn-no/
 
 ---
 
-### Task 7 — Extract `packages/umbraco-client`
+### Task 7 — Extract `packages/umbraco-client` — DONE
 
-**Goal:** shared TypeScript client for Umbraco Delivery API. Each app keeps its own block-type definitions.
+**Done:**
+- `pnpm-workspace.yaml` adds `'packages/*'`. Workspace symlinks resolve in both apps' `node_modules/@portals/umbraco-client`.
+- New `packages/umbraco-client/` (private workspace package, `@portals/umbraco-client`, `type: module`, exports `./src/index.ts` directly — no build step). Tsconfig with DOM lib for standalone type-check.
+- Package surface (intersection only — app-specific mappers stay in apps):
+  - **Types** (`src/types.ts`): `UmbracoItem`, `UmbracoCollectionResponse<T>`, `UmbracoMedia`, `UmbracoBlock`, `UmbracoRoute`, `FetchOptions`, `RichTextNode`.
+  - **Client factory** (`src/client.ts`): `createDeliveryApiClient({ baseUrl, apiKey?, defaultCulture?, apiPath? })` returns `{ fetchItem, fetchCollection, buildItemUrl, buildCollectionUrl }`. `fetchCollection` accepts `{ fetch, filter (string | string[]), sort, skip, take, search, fields, preview, culture }` — covers every URL shape both apps build today.
+  - **RichText converter** (`src/rich-text.ts`): `richTextToHtml`, `nodeToPlainText`, `isRichTextRoot` — verbatim from kinorge, lifted out as a pure function.
+  - **Media + plain-text helpers** (`src/media.ts`): `mapMedia`, `getMediaUrl(media, publicBaseUrl)` (caller binds the public URL), `getPlainText(blocks, maxLength?)`.
+- Package is fetch-only / framework-free — no `node:*` APIs, so Cloudflare Workers don't need `nodejs_compat`.
+- `apps/astro-infoportal/src/api/umbraco/client.ts` (171 → 100 lines): all 7 exported functions (`fetchUmbracoContent`, `fetchUmbracoChildren`, `fetchUmbracoChildrenInEditorOrder`, `fetchUmbracoContentList`, `fetchUmbracoAncestors`, `fetchUmbracoStartPage`, `fetchUmbracoRelated`) keep identical signatures — this matters because there are ~30 consumers across `src/transformers/` and `src/pages/`. URL building, header building, culture mapping all delegate to the package.
+- `apps/astro-kinorge/src/lib/umbraco.ts` (1418 → 1163 lines, ~250 lines deleted): inline `RichTextNode`/`richTextToHtml`/`nodeToPlainText`/`renderAttributes`/`escapeHtml` removed; inline `UmbracoItem`/`UmbracoResponse`/`UmbracoBlock`/`UmbracoMedia`/`FetchOptions` types removed; inline `mapMedia` removed; inline `fetchCollection<T>` HTTP wrapper replaced with the package's `client.fetchCollection`; `searchContent` URL building replaced with `client.fetchCollection({ search, take, preview })`; `getMediaUrl` now thinly wraps the package version with the bound `UMBRACO_PUBLIC_URL`; `getPlainText` re-exports the package version. All consumer-facing exports preserved (`getArtikkel`, `getCase`, `getOmOss`, `getForside`, `searchContent`, types like `Artikkel`/`UmbracoBlock`/`VeiledningKort` etc.). The `mapItem<T>` switch and all `mapArtikkelBlocks`/`mapAccordionSections`/`mapTipItems`/`mapEventItems`/`mapVeiledningKort`/`mapVerktoyKort`/`mapMerkelapper`/`mapKategori` mappers stay in the app — they encode the ki content-type taxonomy.
+- Verification: `pnpm --filter astro-infoportal build` and `pnpm --filter astro-kinorge build` both clean; `tsc --noEmit` clean against the package source.
 
-**Sub-steps:**
-1. **Update workspace:** edit `pnpm-workspace.yaml` to add `'packages/*'`.
-2. **Create** `packages/umbraco-client/` with package.json (`name: "@portals/umbraco-client"`, `private: true`), tsconfig, src.
-3. **Identify shared API:** read `apps/astro-infoportal/src/api/umbraco/client.ts` (lean) and `apps/astro-kinorge/src/lib/umbraco.ts` (~46KB, comprehensive). Extract:
-   - Delivery API HTTP client (URL config, API key header, preview-mode handling)
-   - Common types: `UmbracoContent`, `UmbracoBlock`, `UmbracoMediaItem`, generic `mapItem<T>()`
-   - Generic mapper conventions
-4. **Keep app-specific:** each app's block-type definitions and their specific mappers stay in the app.
-5. **Update consumers:** `apps/astro-infoportal/src/api/umbraco/client.ts` and `apps/astro-kinorge/src/lib/umbraco.ts` import from `@portals/umbraco-client` instead of duplicating.
-6. **Build verification:** both apps build with the package.
+**Behavior changes (small, intentional):**
+- `fetchUmbracoStartPage` now returns `null` on any thrown error (network or HTTP). Original returned `null` only on `!res.ok` and let network errors propagate. Practical effect identical for callers (they handle `null` either way) and slightly more resilient.
 
-**Watch-outs:**
-- The two existing implementations diverge in style. Don't force one app's conventions on the other — extract the *intersection* and let app-specific mappers stay app-local.
-- Cloudflare Workers + workspace package: bundling needs `nodejs_compat` flag if package uses any node:* APIs. Default to fetch-only.
-- ki's `lib/umbraco.ts` is 46KB and has all block interfaces inline — those stay in app, only the HTTP/mapper plumbing moves.
+**Follow-ups (not Task 7 scope):**
+- **Generic block-list extractor.** Both apps' block mappers all share a `(value as any)?.items → map` pattern (see kinorge `mapAccordionSections`/`mapTipItems`/`mapEventItems`/`mapVeiledningKort`/`mapVerktoyKort`). A small `mapBlockList<T>(value, mapper)` helper in the package would let those collapse to one-liners, but the gain is small and the type ergonomics are tricky. Defer until a third app or a third pattern shows up.
+- **Altinn could adopt the RichText converter and the typed `UmbracoItem` interface** in its transformers (currently they walk untyped JSON). Optional — significant blast radius for marginal type safety gain.
+- **Per-app block-type interfaces and mappers** still live in each app (~120 + 290 lines in kinorge). Right call per the locked-in decisions: the two block taxonomies diverge too much (~45 vs ~12 types). Task 8 (`packages/ui`) is where shared *components* land, with each app injecting its own block registry into a `BlocksRenderer` base.
+- **`searchContent` fallback path** in kinorge still calls the local `fetchCollection<T>` wrapper; it doesn't need to change but is worth revisiting once the search story is unified between portals.
+- **Package versioning:** package is `0.0.0` and consumed via `workspace:*`. No publishing intent; pin a real version only if/when the package goes external.
+
+**Files changed:**
+- `pnpm-workspace.yaml` (added `packages/*`)
+- `packages/umbraco-client/package.json` (new)
+- `packages/umbraco-client/tsconfig.json` (new)
+- `packages/umbraco-client/src/{index,types,client,rich-text,media}.ts` (new)
+- `apps/astro-infoportal/package.json` (added `@portals/umbraco-client: workspace:*`)
+- `apps/astro-infoportal/src/api/umbraco/client.ts` (rewrite on top of factory)
+- `apps/astro-kinorge/package.json` (added `@portals/umbraco-client: workspace:*`)
+- `apps/astro-kinorge/src/lib/umbraco.ts` (~250 lines removed; uses shared package)
+- `pnpm-lock.yaml` (workspace link)
 
 ---
 
@@ -348,8 +364,8 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 ## Where to pick up next
 
-With Tasks 4, 5, and 6 done, both the frontend reuse path (Tasks 7, 8) and the .NET extraction path (Task 9) are unblocked. Recommended next:
+With Tasks 4–7 done, frontend reuse has its first shared package and the .NET extraction path (Task 9) is also unblocked. Recommended next:
+- **Task 8** (`packages/ui` extraction) — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives). Now the easiest big win since the workspace + package pattern is proven by Task 7.
 - **Task 9** (`Portals.Umbraco.Shared` extraction) — the Entra composer trio now exists in both apps and is ripe to deduplicate. Also lets Task 10's Azure SQL wiring land in the shared library from the start.
-- **Task 7** (`packages/umbraco-client` extraction) — the next big frontend reuse step now that astro-kinorge is on the same toolchain.
 - Coordinate the Task 6 follow-ups (ki Entra app registration, secret delivery, `BackOfficeHost` in prod) with whoever owns the ki tenant — these are deploy-side, not code-side.
 - Address Task 5 follow-ups (a11y debt, CI integration) opportunistically.
