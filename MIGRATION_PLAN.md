@@ -20,8 +20,10 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 7 | Extract packages/umbraco-client | done |
 | 8 | Extract packages/ui with shared Astro components | pending |
 | 9 | Extract Portals.Umbraco.Shared .NET class library | done |
-| 10 | Migrate umbraco-infoportal from SQLite to Azure SQL | pending |
-| 11 | Migrate umbraco-kinorge from SQLite to Azure SQL | pending |
+| 10 | Reshape umbraco-kinorge runtime to match infoportal SQLite hosting | done |
+| 11 | Hoist Azure Key Vault wiring into `Portals.Umbraco.Shared` | done |
+| 12 | Add AKS deploy plumbing for umbraco-kinorge | pending |
+| 13 | Drop Container App URL vestiges from astro-kinorge | pending |
 
 ---
 
@@ -68,7 +70,7 @@ info-altinn-no/
 | Two frontends, not one | Block libraries diverge too much (~45 vs ~12 types); shared packages is the right granularity |
 | Cloudflare Workers for both frontends | Drop Deno+Docker for astro-kinorge; unify deploy story |
 | Entra ID on both CMSes | Replaces ki-cms's seed-user (`admin@ki.norge.no`) as prod auth |
-| Azure SQL for both CMSes | Replaces SQLite + Litestream entirely; alintn-cms is the canary, kinorge follows |
+| SQLite for both CMSes (matches infoportal AKS PVC model) | Drops Litestream entirely; AKS `replicas: 1` + `strategy: Recreate` + `ReadWriteOnce` PVC give the single-writer guarantee that Litestream was working around |
 | uSync for schema on both | Already done for ki-cms in Task 1; matches altinn-cms |
 | pnpm workspace | ki was already pnpm; altinn moves from npm |
 | Biome (no ESLint/Prettier) | Altinn already uses it; ki had no linter |
@@ -83,7 +85,7 @@ info-altinn-no/
 
 | Item | Why |
 |---|---|
-| Litestream pattern | Obsolete once Azure SQL replaces SQLite — drop, don't extract |
+| Litestream pattern | Replaced by AKS PVC + `Recreate` strategy (infoportal hosting model) — drop in Task 10, don't extract |
 | `umbraco-infoportal.csproj` filename / `<RootNamespace>umbraco_infoportal</RootNamespace>` | Renaming touches every C# `using` statement |
 | `umbraco-kinorge/KiNorge.Cms.csproj` filename / namespaces | Same — leave alone |
 | `astro-infoportal` package.json `name` | Cloudflare Worker identifier; renaming forces deploy-side rename |
@@ -275,8 +277,8 @@ info-altinn-no/
 
 **Conscious deferrals (not extracted):**
 - **`HeadlessPreviewUrlProvider.cs` (kinorge):** stayed in `apps/umbraco-kinorge/Composers/`. Depends on `Kjac.HeadlessPreview` 3.0.0; pulling that into the shared lib would force altinn to take the dependency transitively even though altinn doesn't use headless preview. The right home is a separate sub-csproj `dotnet/Portals.Umbraco.Shared.HeadlessPreview/` (or similar) only consumed by kinorge — not worth scaffolding until altinn shows interest.
-- **`SandkasseSingleInstanceHandler.cs` (kinorge):** stayed in `apps/umbraco-kinorge/Composers/`. Hard-coded to the kinorge content type alias `sandkasse`; not generic. Plan itself flags it as "may be unnecessary on Azure SQL" — likely deletable after Task 11.
-- **Azure SQL connection-string + Key Vault wiring:** plan listed this for extraction, but neither CMS has Azure SQL wiring yet. Will land naturally in Task 10 (altinn first, in the shared lib from the start).
+- **`SandkasseSingleInstanceHandler.cs` (kinorge):** stayed in `apps/umbraco-kinorge/Composers/`. Hard-coded to the kinorge content type alias `sandkasse`; not generic. This is a content-rule (refuses a 2nd `sandkasse` content node), not a SQLite single-writer guard — keep it.
+- **Azure Key Vault wiring:** plan listed this for extraction; will land in Task 11 (hoist altinn's `Program.cs` block into the shared lib so kinorge can consume it).
 
 **Behavior changes (small, intentional):**
 - Role mapping is now config-driven instead of hard-coded. Existing behavior preserved verbatim via the new `appsettings.json` entries.
@@ -287,7 +289,7 @@ info-altinn-no/
 - ~~Altinn's `apps/umbraco-infoportal/Program.cs` still calls `.AddAzureBlobMediaFileSystem()` and `.AddAzureBlobImageSharpCache()` inline (lines 46–47). The auto-discovered shared composer now also registers them when config is present — pre-existing double-registration (was the case in Task 6 as well). Decide later whether to drop the inline calls in Program.cs and rely solely on the shared composer.~~ **Resolved:** dropped both inline calls from `apps/umbraco-infoportal/Program.cs`; the shared `AzureBlobFileSystemComposer` (auto-discovered via `AddComposers()`) is now the single registration point. Behavior gain: managed identity via `TryCreateBlobContainerClientUsingUri` + `DefaultAzureCredential` (the inline overload didn't pass a client factory). Build clean.
 - Kinorge `appsettings.Production.json` still has `MicrosoftEntraId` without `RoleMappings`/`DefaultUmbracoGroup`. Production inherits from `appsettings.json` (which has them), so this is fine — but if/when prod-specific role taxonomies emerge, override there.
 - The shared lib's role-mapping config schema is convention-only — there's no JSON schema entry for it. If we want IntelliSense in `appsettings.json`, add a small schema fragment.
-- **Azure Key Vault wiring** — altinn's Program.cs has the `KeyVaultOptions` + `AddAzureKeyVault` block (lines 15–39). Kinorge does not. When Task 10/11 lands, hoist this into the shared lib (or a sub-helper) so both CMSes resolve secrets the same way.
+- **Azure Key Vault wiring** — altinn's Program.cs has the `KeyVaultOptions` + `AddAzureKeyVault` block (lines 15–39). Kinorge does not. Tracked as Task 11 — hoist into the shared lib so both CMSes resolve secrets the same way.
 - **`Portals.Umbraco.Shared.HeadlessPreview` sub-csproj** when/if altinn adopts headless preview — see deferral above.
 - **Composer auto-discovery vs explicit registration:** Umbraco's `AddComposers()` scans referenced assemblies for `IComposer` implementations. Both shared composers in this lib are auto-discovered by both apps. Explicit opt-in is possible via `[ComposeAfter]`/`[ComposeBefore]` if ordering becomes an issue — none observed yet.
 
@@ -307,35 +309,101 @@ info-altinn-no/
 
 ---
 
-### Task 10 — Migrate umbraco-infoportal from SQLite to Azure SQL
+### Task 10 — Reshape umbraco-kinorge runtime to match infoportal SQLite hosting — DONE
 
-**Goal:** altinn-cms validates the Azure SQL path, then ki-cms follows.
+**Done:**
+- **Dockerfile** rewritten to mirror `apps/umbraco-infoportal/Dockerfile`: monorepo-root build context, copies `KiNorge.Cms.csproj` + `Portals.Umbraco.Shared.csproj` for restore, two-stage build → publish, `ENTRYPOINT ["dotnet", "KiNorge.Cms.dll"]`. Litestream install, `chmod 777`, `entrypoint.sh` CMD all gone. ASPNETCORE_URLS no longer hard-coded — the base image's default `http://+:8080` plus `EXPOSE 8080` is sufficient.
+- **Deleted** `apps/umbraco-kinorge/entrypoint.sh` and `apps/umbraco-kinorge/litestream.yml` via `git rm`.
+- **Single-instance guard stripped** from `apps/umbraco-kinorge/Program.cs` — the 38-line block (TCP probe on 5000/44391 + `.lock` file). AKS `replicas: 1` + `strategy: Recreate` + `ReadWriteOnce` PVC give the single-writer guarantee that the guard was working around. Health endpoints, OpenIddict dev relaxation, diagnostics endpoint all preserved. CS0618 warning at `Program.cs:92` from the plan is now at `Program.cs:57` (carryover, unchanged).
+- **`apps/umbraco-kinorge/ContainerSupport.cs` added**, namespace `KiNorge.Cms` (matches the project's other namespaces — `KiNorge.Cms.Composers` etc.), removes `UseHttpsValidator` so the container runs cleanly behind the AKS ingress that terminates TLS. Auto-discovered via `AddComposers()`, no Program.cs wiring needed.
+- **`appsettings.Production.json` rewritten** to mirror infoportal's keys:
+  - `ConnectionStrings.umbracoDbDSN` = `"Data Source=|DataDirectory|/Umbraco.sqlite.db;Cache=Shared;Foreign Keys=True;Pooling=True"`, `_ProviderName` = `"Microsoft.Data.Sqlite"`.
+  - Hosting/runtime keys hoisted from `appsettings.json` into the prod overlay where infoportal has them: `Umbraco:CMS:Runtime:Mode = Production`, `Runtime:LocalTempStorageLocation = EnvironmentTemp`, `Global:MainDomLock = FileSystemMainDomLock`, `Global:UseHttps = false`, `ModelsBuilder:ModelsMode = Nothing`, `Examine:LuceneDirectoryFactory = SyncedTempFileSystemDirectoryFactory`.
+  - `WebRouting:UmbracoApplicationUrl = https://cms.ki.norge.no` and `Security:BackOfficeHost = https://cms.ki.norge.no`. Test-env override via `appsettings.Test.json` or env vars (`Umbraco__CMS__Security__BackOfficeHost=https://cms.test-ki.norge.no`) — Task 12 wires this.
+  - `MicrosoftEntraId` block + `HeadlessPreview` block preserved verbatim from previous prod settings.
+- **`docker-compose.yml`** — added `umbraco-kinorge` service mirroring `umbraco`. Build context = repo root, port 8081→8080 (avoids 8080 collision with infoportal), separate `umbraco_kinorge_{logs,data,media}` volumes. `docker compose config` validates clean.
+- **Verification:** `dotnet build` clean on both `apps/umbraco-kinorge` and `apps/umbraco-infoportal` (only pre-existing CS0618 + Umbraco transitive NU190x vulnerabilities). `docker compose config` validates the new service. Full `docker compose build` deferred (multi-GB SDK image pull, identical Dockerfile structure to umbraco-infoportal which already builds in CI).
 
-**Sub-steps:**
-1. **Provision** Azure SQL Server + database. Use `infrastructure/altinn-portaler-test` for the test environment first. Coordinate with whoever owns Azure infra.
-2. **Add NuGet:** `Microsoft.Data.SqlClient` (replaces or complements `SQLitePCLRaw.bundle_e_sqlite3` — Umbraco's SqlServer provider lives in `Umbraco.Cms.Persistence.SqlServer` which may be transitively required).
-3. **Update appsettings:** swap `umbracoDbDSN_ProviderName` from `Microsoft.Data.Sqlite` to `Microsoft.Data.SqlClient`. Connection string via Key Vault (`info-altinn` already uses Azure Key Vault in Production).
-4. **First-boot:** Umbraco runs migrations to create SQL Server schema. Verify on test environment.
-5. **Content migration:** if existing SQLite content matters, export/import via uSync (schema is already in source control; content is the question). Or accept fresh start in a non-prod environment first.
-6. **Update deploy:** docker-compose can stay with SQLite for local dev OR also point at a dev Azure SQL. Decide per-developer.
-7. **Roll out test → prod.**
+**Conscious deferrals (not Task 10 scope):**
+- **Per-env Production overrides.** Hard-coded `cms.ki.norge.no` is correct for prod. Test-env overrides arrive in Task 12 via the syncroot configmap (`Umbraco__CMS__WebRouting__UmbracoApplicationUrl` + `Umbraco__CMS__Security__BackOfficeHost` env vars), not as a tracked `appsettings.Test.json`.
+- **`appsettings-schema.Umbraco.Licenses.json`** still present in `apps/umbraco-kinorge/`. Not deleted; appears to be auto-generated.
 
-**Watch-outs:**
-- Umbraco SQLite schema ≠ SQL Server schema in subtle ways (collation, datetime precision). Migrations should handle this but watch logs.
-- Azure SQL needs firewall rules / managed identity for the Container App to connect.
-- Long-running step. Plan for a maintenance window for prod cutover.
+**Files changed:**
+- `apps/umbraco-kinorge/Dockerfile` (rewrite — monorepo build context, no Litestream)
+- `apps/umbraco-kinorge/Program.cs` (stripped 38-line single-instance guard)
+- `apps/umbraco-kinorge/ContainerSupport.cs` (new — UseHttpsValidator removal)
+- `apps/umbraco-kinorge/appsettings.Production.json` (rewrite — SQLite DSN + hosting keys)
+- `apps/umbraco-kinorge/entrypoint.sh` (deleted)
+- `apps/umbraco-kinorge/litestream.yml` (deleted)
+- `docker-compose.yml` (+`umbraco-kinorge` service on port 8081)
 
 ---
 
-### Task 11 — Migrate umbraco-kinorge from SQLite to Azure SQL
+### Task 11 — Hoist Azure Key Vault wiring into `Portals.Umbraco.Shared` — DONE
 
-**Goal:** mirror Task 10 for ki-cms once altinn has validated the path.
+**Done:**
+- **`dotnet/Portals.Umbraco.Shared/Configuration/KeyVaultOptions.cs`** (new, namespace `Portals.Shared.Configuration`) — verbatim port of the old `umbraco_infoportal.Options.KeyVaultOptions`. Same `SectionName = "KeyVault"`, same `AkvUri` + `Enabled` properties, same `AkvUriKey` constant.
+- **`dotnet/Portals.Umbraco.Shared/Configuration/KeyVaultConfigurationExtensions.cs`** (new) — extension method `IConfigurationBuilder.AddPortalsKeyVault(IConfiguration source, IHostEnvironment environment)`. Behavior preserved verbatim from infoportal's old inline block: `Enabled` defaults to `!environment.IsDevelopment()`; throws `InvalidOperationException` on missing or non-absolute `AkvUri` *only when enabled*; otherwise no-ops. Uses `DefaultAzureCredential` so it picks up workload identity in AKS and `az login` locally.
+- **NuGet refs moved.** `Azure.Extensions.AspNetCore.Configuration.Secrets 1.5.0` added to `Portals.Umbraco.Shared.csproj` (`Azure.Identity 1.21.0` was already there from Task 9). Both refs dropped from `apps/umbraco-infoportal/umbraco-infoportal.csproj`. Kinorge inherits both transitively via the existing ProjectReference — no csproj change needed there.
+- **Both Program.cs files updated:**
+  - `apps/umbraco-infoportal/Program.cs` — 33-line inline block (lines 1–39 minus boilerplate) replaced with `builder.Configuration.AddPortalsKeyVault(builder.Configuration, builder.Environment);`. `using Azure.*` lines removed. `using Portals.Shared.Configuration;` added.
+  - `apps/umbraco-kinorge/Program.cs` — added the same call (and `using Portals.Shared.Configuration;`) just after `WebApplication.CreateBuilder(args)`.
+- **`apps/umbraco-kinorge/appsettings.Production.json`** — added `KeyVault: { "Enabled": true }`. Per-env `AkvUri` arrives via env var (`KeyVault__AkvUri`), to be supplied by the kinorge syncroot configmap in Task 12.
+- **Old `apps/umbraco-infoportal/Options/KeyVaultOptions.cs` deleted** via `git rm`. (The `Options/` folder is now empty — left in place; kinorge has no `Options/` and infoportal has no other code in it.)
+- **Verification:** `dotnet build` clean for both CMSes — only pre-existing warnings (NU1902/NU1903 from Umbraco transitive deps; CS0618 from kinorge `Program.cs`). Behavior parity for infoportal: same `KeyVault:Enabled = true` in prod, same `AkvUri` env var wiring, same `DefaultAzureCredential` workload identity path — no deploy-side change needed.
 
-**Sub-steps:** same as Task 10, applied to `apps/umbraco-kinorge` with ki's Azure SQL resource.
+**Conscious deferrals (not Task 11 scope):**
+- **Workload identity for kinorge** — wired in Task 12 (`syncroot/base/umbraco-kinorge/serviceaccount.yaml` + AKV access policy per env, mirroring `syncroot/base/umbraco/serviceaccount.yaml`).
+- **`KeyVault` schema entry** — no JSON schema for the section; infoportal didn't have one either. If we want IntelliSense in `appsettings.json`, add a small fragment alongside the `MicrosoftEntraId` one suggested in Task 9 follow-ups.
+- **Empty `apps/umbraco-infoportal/Options/` directory** — left in place rather than removed (git doesn't track empty dirs). Will disappear on its own if the next file added there is in a different folder.
 
-**Decisions:**
-- Same SQL Server instance with separate databases? Or separate instances? Recommendation: separate databases on a shared instance (cost-effective, still independent).
-- Drop `apps/umbraco-kinorge/litestream.yml` and `entrypoint.sh` (Litestream-related boot logic) once on Azure SQL.
+**Files changed:**
+- `dotnet/Portals.Umbraco.Shared/Configuration/KeyVaultOptions.cs` (new)
+- `dotnet/Portals.Umbraco.Shared/Configuration/KeyVaultConfigurationExtensions.cs` (new)
+- `dotnet/Portals.Umbraco.Shared/Portals.Umbraco.Shared.csproj` (+`Azure.Extensions.AspNetCore.Configuration.Secrets 1.5.0`)
+- `apps/umbraco-infoportal/umbraco-infoportal.csproj` (−`Azure.Extensions.AspNetCore.Configuration.Secrets`, −`Azure.Identity`)
+- `apps/umbraco-infoportal/Program.cs` (inline block → `AddPortalsKeyVault` call)
+- `apps/umbraco-infoportal/Options/KeyVaultOptions.cs` (deleted)
+- `apps/umbraco-kinorge/Program.cs` (added `AddPortalsKeyVault` call)
+- `apps/umbraco-kinorge/appsettings.Production.json` (+`KeyVault.Enabled = true`)
+
+---
+
+### Task 12 — Add AKS deploy plumbing for umbraco-kinorge
+
+**Goal:** kinorge deploys to AKS via syncroot/kustomize the same way infoportal does, with its own Azure Blob media storage and Key Vault.
+
+**Sub-steps:**
+1. **`infrastructure/`** — add a new `kinorge-media-sa` storage account module (mirror `infrastructure/modules/infoportal-media-sa/`), with per-env consumers under `altinn-portaler-test/kinorge-media-sa-test/` and `altinn-portaler-prod/kinorge-media-sa-prod/`. The Container-App-era `kinorgestorage` account is **not** reused — it stays in place during cutover (still holds the Litestream blob backup) and is decommissioned after Task 13 verifies the new model.
+2. **`syncroot/base/umbraco-kinorge/`** — new kustomize base mirroring `syncroot/base/umbraco/`: `deployment.yaml`, `service.yaml`, `httproute.yaml`, `network-policies.yaml`, `serviceaccount.yaml`, `storage.yaml`, `vault.yaml`, `kustomization.yaml`. Image ref: `umbraco-kinorge:1` (pulled from ghcr per step 4). Same PVC defaults as infoportal (`managed-csi-premium` 10Gi for `umbraco-data`, `azurefile-csi-premium` 50Gi for `umbraco-media`) unless ki content volume warrants otherwise.
+3. **Per-env overlays** — kinorge follows its own env taxonomy (`test`, `prod`) per `apps/astro-kinorge/wrangler.jsonc`, parallel to infoportal's `at22`/`at23`/`tt02`/`prod`. Add `syncroot/kinorge-test/kustomization.yaml` and `syncroot/kinorge-prod/kustomization.yaml` that include the new kinorge base. Inject env vars: `KeyVault__AkvUri`, `Umbraco__Storage__AzureBlob__Media__ConnectionString`, `MicrosoftEntraId__ClientId`/`ClientSecret`/`Authority`.
+4. **CI** — extend `.github/workflows/docker-publish.yaml` to also build `apps/umbraco-kinorge/Dockerfile` and push as `ghcr.io/Altinn/umbraco-kinorge:<tag>`. Either parameterize the existing workflow with a matrix, or add a sibling `docker-publish-kinorge.yaml`.
+5. **DNS / hostnames** — kinorge CMS per-env hostnames:
+   - prod: `cms.ki.norge.no` (already established in `apps/astro-kinorge/wrangler.jsonc` as `UMBRACO_URL` for prod).
+   - test: `cms.test-ki.norge.no` (mirrors the existing `test-ki.norge.no` frontend pattern).
+
+   Wire HTTPRoute + `Umbraco:CMS:Security:BackOfficeHost` accordingly. Cloudflare DNS for `*.ki.norge.no` already exists; the test record needs adding.
+6. **Entra app registration** — ki tenant (`Digitaliseringsdirektoratet ai-dev`, tenant `cd0026d8...`) needs the prod reply-URL `https://cms.ki.norge.no/signin-entra` (and the test equivalent). Carryover from Task 6.
+
+**Watch-outs:**
+- Don't delete the Litestream blobs in `kinorgestorage / umbraco-db` until the new AKS deployment is verified — they're the only existing copy of historical kinorge content.
+- Workload identity setup needs an Entra-tied service account + AKV access policy per env.
+
+---
+
+### Task 13 — Drop Container App URL vestiges from astro-kinorge
+
+**Goal:** astro-kinorge no longer references `*.azurecontainerapps.io` once kinorge serves from the new AKS hostnames.
+
+**Sub-steps:**
+1. **`apps/astro-kinorge/wrangler.jsonc`** — replace `test.UMBRACO_URL` / `UMBRACO_PUBLIC_URL` with `https://cms.test-ki.norge.no` (the new test CMS hostname from Task 12).
+2. **`apps/astro-kinorge/src/middleware.ts`** — drop `ki-norge-cms.greentree-c9e56a64.norwayeast.azurecontainerapps.io` from CSP `img-src`, `connect-src`, `frame-ancestors`. Update the "Container Apps already terminates TLS" comment to reference the AKS ingress.
+3. **`apps/astro-kinorge/src/pages/api/health/ready.ts`** — drop the `azurecontainerapps.io` fallback URL; drop the "Used by Container Apps" comment.
+4. **`apps/astro-kinorge/src/pages/api/status-checks.ts`** — point `FRONTEND_URL` and `CMS_URL` at the new public hostnames (or drop the file if the new model handles status differently).
+5. **`apps/astro-kinorge/src/pages/robots.txt.ts`** — drop `ki-norge-frontend.greentree-c9e56a64.norwayeast.azurecontainerapps.io` from `PROD_HOSTS`.
+
+**Watch-outs:**
+- Sequence after Task 12 cutover — these URLs are still referenced by clients pointing at the old Container App until traffic switches.
 
 ---
 
@@ -349,9 +417,11 @@ Task 2 (done) ─┼─→ Task 3 (done) ─┬─→ Task 4 ─┬─→ Task 7
                                   │
                                   ├─→ Task 5  (independent of 4 but works best after)
                                   │
-                                  └─→ Task 6 (done) ─→ Task 9 (done) ─┬─→ Task 10 ─→ Task 11
-                                                       │
-                                                       └─→ (CMS reuse complete)
+                                  └─→ Task 6 (done) ─→ Task 9 (done) ─┬─→ Task 10 (done) ─┐
+                                                                       │                   ├─→ Task 12 ─→ Task 13
+                                                                       └─→ Task 11 (done) ─┘
+                                                                                           │
+                                                                                           └─→ (CMS hosting parity complete)
 ```
 
 ---
@@ -398,8 +468,8 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 ## Where to pick up next
 
-With Tasks 4–7 and 9 done, both frontend and .NET reuse have shared packages and the Azure SQL path (Task 10) is unblocked — the shared lib is the natural home for SQL connection-string + Key Vault wiring. Recommended next:
-- **Task 8** (`packages/ui` extraction) — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives). The workspace + package pattern is proven by Task 7.
-- **Task 10** (Azure SQL on altinn-cms) — land the connection-string + Key Vault helpers in `Portals.Umbraco.Shared` from the start so Task 11 (kinorge) is just config. Hoist altinn's existing Key Vault wiring out of `Program.cs` while you're there.
-- Coordinate the Task 6 follow-ups (ki Entra app registration, secret delivery, `BackOfficeHost` in prod) with whoever owns the ki tenant — these are deploy-side, not code-side.
+With Tasks 4–7 and 9–11 done, both frontend and .NET reuse have shared packages and umbraco-kinorge is structurally ready for AKS+SQLite hosting. Remaining work:
+- **Task 12** (AKS deploy plumbing for kinorge) is the long pole — depends on coordination with whoever owns ki Azure infra (storage account decision, hostnames, AKV provisioning, Entra app registration carryover from Task 6, workload identity for the kinorge service account). All upstream code prerequisites (Tasks 10 + 11) are now in place.
+- **Task 13** (frontend Container-App URL cleanup) sequences after Task 12 cutover so the old hosts stay reachable during traffic switch.
+- **Task 8** (`packages/ui` extraction) is independent of all of the above — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives) opportunistically.
 - Address Task 5 follow-ups (a11y debt, CI integration) opportunistically.
