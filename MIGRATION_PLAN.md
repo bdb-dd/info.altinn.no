@@ -22,7 +22,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 9 | Extract Portals.Umbraco.Shared .NET class library | done |
 | 10 | Reshape umbraco-kinorge runtime to match infoportal SQLite hosting | done |
 | 11 | Hoist Azure Key Vault wiring into `Portals.Umbraco.Shared` | done |
-| 12 | Add AKS deploy plumbing for umbraco-kinorge | pending |
+| 12 | Add AKS deploy plumbing for umbraco-kinorge | done |
 | 13 | Drop Container App URL vestiges from astro-kinorge | pending |
 
 ---
@@ -369,25 +369,56 @@ info-altinn-no/
 
 ---
 
-### Task 12 — Add AKS deploy plumbing for umbraco-kinorge
+### Task 12 — Add AKS deploy plumbing for umbraco-kinorge — DONE
 
-**Goal:** kinorge deploys to AKS via syncroot/kustomize the same way infoportal does, with its own Azure Blob media storage and Key Vault.
+**Done:**
+- **Terraform module** `infrastructure/modules/kinorge-media-sa/` — verbatim mirror of `infoportal-media-sa` (Standard ZRS storage account, `umbraco` blob container, shared key access disabled, blob versioning on, optional `Storage Blob Data Contributor` to a UAMI, Reader/Contributor groups). Kept as a separate module rather than reusing `infoportal-media-sa` so future ki-specific tweaks don't entangle infoportal infra. `terraform validate` clean against test + prod consumers.
+- **Per-env Terraform consumers**:
+  - `infrastructure/altinn-portaler-test/kinorge-media-sa-test/` — RG `kinorge-media-sa-test`, SA base name `kinorgemediatest` (final: `kinorgemediatest<4-char-suffix>`), Norway East, `finops_product=kinorge`. Pre-seeded blob reader/contributor groups match the infoportal-at22 tfvars (DIS AKS Reader/Admin Dev IP). `umbraco_sp_object_id` left empty pending UAMI provision.
+  - `infrastructure/altinn-portaler-prod/kinorge-media-sa-prod/` — RG `kinorge-media-sa-prod`, SA base name `kinorgemediaprod`, same shape.
+  - Both consumers reuse the existing `Altinn-Portaler-Test`/`Altinn-Portaler-Prod` subscriptions and their OIDC environments via `AZURE_CLIENT_ID_ALTINN_PORTALER_{TEST,PROD}` / `AZURE_SUBSCRIPTION_ID_ALTINN_PORTALER_{TEST,PROD}` — same secrets the infoportal SA workflows use.
+- **Terraform CI workflows**:
+  - `.github/workflows/kinorge-media-sa-test.yml` — plan on PR / push to main, apply on main; OIDC environment `test`. Path-triggered on the consumer dir + module dir.
+  - `.github/workflows/kinorge-media-sa-prod.yml` — same shape with environment `prod`.
+- **Syncroot base** `syncroot/base/umbraco-kinorge/` — full mirror of `syncroot/base/umbraco/` with `umbraco-kinorge` naming throughout:
+  - `kustomization.yaml` — `app.kubernetes.io/part-of: kinorge`, `app.kubernetes.io/name: umbraco-kinorge`, same resource list.
+  - `deployment.yaml` — image `umbraco-kinorge:1`, container/volume names prefixed, `umbraco-kinorge-dis-vault` configmap reference for `KeyVault__AkvUri`, SQLite DSN baked in (matches Task 10 prod settings), workload-identity label.
+  - `service.yaml`, `httproute.yaml`, `network-policies.yaml` — selectors and resource names re-prefixed; linkerd `MeshTLSAuthentication.identities` unchanged (still the shared `altinn-traefik` SA).
+  - `storage.yaml` — `umbraco-kinorge-data` 10Gi `managed-csi-premium` (RWO) + `umbraco-kinorge-media` 50Gi `azurefile-csi-premium` (RWX), same defaults as infoportal per the plan.
+  - `serviceaccount.yaml` — separate `umbraco-kinorge` SA with `${UMBRACO_KINORGE_CLIENT_ID}` / `${UMBRACO_KINORGE_PRINCIPAL_ID}` placeholders; tenant ID `cd0026d8-...` is the same tenant infoportal already uses.
+  - `vault.yaml` — `Vault` CRD bound to the kinorge SA; `groupObjectId` reuses the DIS AKS Admin Dev IP group (`42688626-...`) — fine for the dev/test portaler subscriptions; revisit if kinorge ever moves into a different access-control scope.
+- **Per-env overlays** at `syncroot/kinorge-test/` and `syncroot/kinorge-prod/`:
+  - Both reference `../base/umbraco-kinorge` directly (NOT `../base`, which only includes `umbraco`). This keeps the two app deployments cleanly independent — updating the infoportal kustomization can't accidentally redeploy kinorge and vice versa.
+  - `namespace: product-kinorge` (parallels `product-infoportal`).
+  - Image map `umbraco-kinorge` → `altinncr.azurecr.io/ghcr.io/altinn/umbraco-kinorge:will-be-replaced` (workflow patches the tag at publish time).
+  - Vault `env` tag patch + Deployment env var patches (`Umbraco__Storage__AzureBlob__Media__{ConnectionString,ContainerName}`).
+  - HTTPRoute `hostnames` patch — `cms.test-ki.norge.no` and `cms.ki.norge.no` respectively.
+  - Test overlay additionally injects `Umbraco__CMS__WebRouting__UmbracoApplicationUrl` + `Umbraco__CMS__Security__BackOfficeHost` to override the prod hostname baked into `appsettings.Production.json` (Task 10). Prod overlay needs no override — `appsettings.Production.json` already points at `https://cms.ki.norge.no`.
+  - Storage account hostnames in the overlay env vars (`https://kinorgemediatestXXXX.blob.core.windows.net`, `https://kinorgemediaprodXXXX.blob.core.windows.net`) are placeholders — the `XXXX` 4-char suffix lands when `terraform apply` runs and must be backfilled before first deploy.
+- **`MicrosoftEntraId__*` not injected via kustomize** — deviation from the plan's literal sub-step 3 wording, matching infoportal's actual pattern. Infoportal's overlays don't set Entra env vars; everything (`ClientId`, `ClientSecret`, `Authority`, etc.) resolves through the Key Vault provider added in Task 11. For kinorge: drop `MicrosoftEntraId--ClientId`, `MicrosoftEntraId--ClientSecret`, `MicrosoftEntraId--Authority` secrets into the per-env AKV (the Vault CRD will provision the AKV) and they'll be loaded automatically. Avoids hardcoding any secret material in kustomize.
+- **Image build workflow** `.github/workflows/docker-publish-kinorge.yaml` — sibling of `docker-publish.yaml` (chosen over a matrix variant for review-time isolation; matches the per-env elasticsearch/SA workflow pattern already in the repo). Builds `apps/umbraco-kinorge/Dockerfile` from the monorepo root and pushes `ghcr.io/Altinn/umbraco-kinorge:<tag>` with cosign signing. `workflow_dispatch` only — no automatic build on push.
+- **Syncroot publish workflow** `.github/workflows/publish-syncroot-kinorge.yaml` — sibling of `publish-syncroot-main.yaml`. Choices: `kinorge-test`, `kinorge-prod`. Patches `(.images[] | select(.name == "umbraco-kinorge")).newTag` in the chosen overlay's kustomization, then pushes the syncroot artifact under `kinorge/syncroot` (separate from `infoportal/syncroot` so the two products' Flux subscriptions don't collide). The AzureSQL branch from the infoportal workflow is dropped — kinorge is SQLite-only per the locked-in decisions.
+- **Verification**: `kustomize build syncroot/kinorge-test` and `kustomize build syncroot/kinorge-prod` both render clean (only the same pre-existing `commonLabels deprecated` warning the infoportal overlays emit). Re-rendered the four infoportal overlays to confirm no incidental impact. `terraform fmt -recursive -diff` clean; `terraform validate` clean for both consumers.
 
-**Sub-steps:**
-1. **`infrastructure/`** — add a new `kinorge-media-sa` storage account module (mirror `infrastructure/modules/infoportal-media-sa/`), with per-env consumers under `altinn-portaler-test/kinorge-media-sa-test/` and `altinn-portaler-prod/kinorge-media-sa-prod/`. The Container-App-era `kinorgestorage` account is **not** reused — it stays in place during cutover (still holds the Litestream blob backup) and is decommissioned after Task 13 verifies the new model.
-2. **`syncroot/base/umbraco-kinorge/`** — new kustomize base mirroring `syncroot/base/umbraco/`: `deployment.yaml`, `service.yaml`, `httproute.yaml`, `network-policies.yaml`, `serviceaccount.yaml`, `storage.yaml`, `vault.yaml`, `kustomization.yaml`. Image ref: `umbraco-kinorge:1` (pulled from ghcr per step 4). Same PVC defaults as infoportal (`managed-csi-premium` 10Gi for `umbraco-data`, `azurefile-csi-premium` 50Gi for `umbraco-media`) unless ki content volume warrants otherwise.
-3. **Per-env overlays** — kinorge follows its own env taxonomy (`test`, `prod`) per `apps/astro-kinorge/wrangler.jsonc`, parallel to infoportal's `at22`/`at23`/`tt02`/`prod`. Add `syncroot/kinorge-test/kustomization.yaml` and `syncroot/kinorge-prod/kustomization.yaml` that include the new kinorge base. Inject env vars: `KeyVault__AkvUri`, `Umbraco__Storage__AzureBlob__Media__ConnectionString`, `MicrosoftEntraId__ClientId`/`ClientSecret`/`Authority`.
-4. **CI** — extend `.github/workflows/docker-publish.yaml` to also build `apps/umbraco-kinorge/Dockerfile` and push as `ghcr.io/Altinn/umbraco-kinorge:<tag>`. Either parameterize the existing workflow with a matrix, or add a sibling `docker-publish-kinorge.yaml`.
-5. **DNS / hostnames** — kinorge CMS per-env hostnames:
-   - prod: `cms.ki.norge.no` (already established in `apps/astro-kinorge/wrangler.jsonc` as `UMBRACO_URL` for prod).
-   - test: `cms.test-ki.norge.no` (mirrors the existing `test-ki.norge.no` frontend pattern).
+**Conscious deferrals (not Task 12 scope):**
+- **Storage account hostname backfill.** Until `kinorgemediatest`/`kinorgemediaprod` SAs are applied, the overlay placeholders (`...XXXX...`) are not deployable. Backfill is a one-line `yq` after the first `terraform apply` — keeping it manual avoids cross-pipeline coupling between the Terraform workflows and the syncroot artifact.
+- **Workload identity binding.** Each SA needs a UAMI in its respective AKS subscription (DIS test/prod), federated to the `umbraco-kinorge` Kubernetes service account in `product-kinorge` namespace. Once the UAMI exists, set `umbraco_sp_object_id` in the kinorge-media-sa tfvars and replace `${UMBRACO_KINORGE_CLIENT_ID}` / `${UMBRACO_KINORGE_PRINCIPAL_ID}` in `serviceaccount.yaml` (or template via the deploy pipeline the way infoportal does — the var-substitution mechanism isn't visible from the repo, presumably handled by Flux or the syncroot publish action).
+- **Cluster namespace + Flux subscription.** `product-kinorge` namespace must exist in both the test and prod AKS clusters, and Flux needs to be told to subscribe to the new `kinorge/syncroot:kinorge-test` / `:kinorge-prod` artifacts. Coordinate with whoever owns the AKS infra.
+- **DNS.** `cms.ki.norge.no` and `cms.test-ki.norge.no` need DNS records pointing at the AKS ingress (mirrors how `infoportal.<env>.dis-core.altinn.cloud` is wired). Cloudflare zone for `ki.norge.no` already exists; the test/prod CMS A/CNAME records need adding.
+- **Entra app registration.** Carryover from Task 6 — ki Entra tenant (`Digitaliseringsdirektoratet ai-dev`, `cd0026d8-...`) needs an app registration for the umbraco-kinorge backoffice with reply URLs `https://cms.ki.norge.no/signin-entra` and `https://cms.test-ki.norge.no/signin-entra`. ClientId / ClientSecret / Authority drop into the per-env AKV as `MicrosoftEntraId--ClientId`, `MicrosoftEntraId--ClientSecret`, `MicrosoftEntraId--Authority` secrets — the Task 11 KeyVault wiring picks them up at startup.
+- **Legacy `kinorgestorage` Container App SA** stays in place during cutover (still holds historical Litestream blobs). Decommission after Task 13 confirms the new AKS path is serving.
 
-   Wire HTTPRoute + `Umbraco:CMS:Security:BackOfficeHost` accordingly. Cloudflare DNS for `*.ki.norge.no` already exists; the test record needs adding.
-6. **Entra app registration** — ki tenant (`Digitaliseringsdirektoratet ai-dev`, tenant `cd0026d8...`) needs the prod reply-URL `https://cms.ki.norge.no/signin-entra` (and the test equivalent). Carryover from Task 6.
-
-**Watch-outs:**
-- Don't delete the Litestream blobs in `kinorgestorage / umbraco-db` until the new AKS deployment is verified — they're the only existing copy of historical kinorge content.
-- Workload identity setup needs an Entra-tied service account + AKV access policy per env.
+**Files added:**
+- `infrastructure/modules/kinorge-media-sa/{main,variables,outputs}.tf`
+- `infrastructure/altinn-portaler-test/kinorge-media-sa-test/{main,variables,outputs,providers}.tf` + `terraform.tfvars` + `README.md`
+- `infrastructure/altinn-portaler-prod/kinorge-media-sa-prod/{main,variables,outputs,providers}.tf` + `terraform.tfvars` + `README.md`
+- `.github/workflows/kinorge-media-sa-test.yml`
+- `.github/workflows/kinorge-media-sa-prod.yml`
+- `.github/workflows/docker-publish-kinorge.yaml`
+- `.github/workflows/publish-syncroot-kinorge.yaml`
+- `syncroot/base/umbraco-kinorge/{kustomization,storage,serviceaccount,vault,deployment,service,httproute,network-policies}.yaml`
+- `syncroot/kinorge-test/kustomization.yaml`
+- `syncroot/kinorge-prod/kustomization.yaml`
 
 ---
 
@@ -418,7 +449,7 @@ Task 2 (done) ─┼─→ Task 3 (done) ─┬─→ Task 4 ─┬─→ Task 7
                                   ├─→ Task 5  (independent of 4 but works best after)
                                   │
                                   └─→ Task 6 (done) ─→ Task 9 (done) ─┬─→ Task 10 (done) ─┐
-                                                                       │                   ├─→ Task 12 ─→ Task 13
+                                                                       │                   ├─→ Task 12 (done) ─→ Task 13
                                                                        └─→ Task 11 (done) ─┘
                                                                                            │
                                                                                            └─→ (CMS hosting parity complete)
@@ -468,8 +499,13 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 ## Where to pick up next
 
-With Tasks 4–7 and 9–11 done, both frontend and .NET reuse have shared packages and umbraco-kinorge is structurally ready for AKS+SQLite hosting. Remaining work:
-- **Task 12** (AKS deploy plumbing for kinorge) is the long pole — depends on coordination with whoever owns ki Azure infra (storage account decision, hostnames, AKV provisioning, Entra app registration carryover from Task 6, workload identity for the kinorge service account). All upstream code prerequisites (Tasks 10 + 11) are now in place.
+With Tasks 4–7 and 9–12 done, both frontend and .NET reuse have shared packages, umbraco-kinorge is structurally ready for AKS+SQLite hosting, and the kustomize/Terraform/CI scaffolding for kinorge deploy is in place. Remaining work:
+- **Task 12 deploy-side follow-ups** (not code changes — coordinate with whoever owns ki Azure infra):
+  - Apply `kinorge-media-sa-{test,prod}` Terraform; backfill the realized SA hostnames into the `syncroot/kinorge-{test,prod}/kustomization.yaml` placeholders (`kinorgemedia{test,prod}XXXX`).
+  - Provision umbraco-kinorge UAMI per env, federate to the `umbraco-kinorge` SA in the `product-kinorge` namespace, set `umbraco_sp_object_id` in the SA tfvars, replace the `${UMBRACO_KINORGE_*}` placeholders in `syncroot/base/umbraco-kinorge/serviceaccount.yaml`.
+  - Create `product-kinorge` namespace in both AKS clusters; subscribe Flux to the new `kinorge/syncroot:kinorge-{test,prod}` artifacts.
+  - Add Cloudflare DNS records for `cms.ki.norge.no` and `cms.test-ki.norge.no` pointing at the AKS ingress.
+  - Register the umbraco-kinorge backoffice Entra app in the ki tenant; drop `MicrosoftEntraId--{ClientId,ClientSecret,Authority}` secrets into the per-env AKV provisioned by the Vault CRD.
 - **Task 13** (frontend Container-App URL cleanup) sequences after Task 12 cutover so the old hosts stay reachable during traffic switch.
 - **Task 8** (`packages/ui` extraction) is independent of all of the above — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives) opportunistically.
 - Address Task 5 follow-ups (a11y debt, CI integration) opportunistically.
