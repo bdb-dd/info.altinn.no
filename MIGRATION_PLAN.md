@@ -23,7 +23,7 @@ Target repo (this one): `/Users/bdbrodie/dev/portals/info-altinn-no/`
 | 10 | Reshape umbraco-kinorge runtime to match infoportal SQLite hosting | done |
 | 11 | Hoist Azure Key Vault wiring into `Portals.Umbraco.Shared` | done |
 | 12 | Add AKS deploy plumbing for umbraco-kinorge | done |
-| 13 | Drop Container App URL vestiges from astro-kinorge | pending |
+| 13 | Drop Container App URL vestiges from astro-kinorge | done |
 
 ---
 
@@ -422,19 +422,28 @@ info-altinn-no/
 
 ---
 
-### Task 13 — Drop Container App URL vestiges from astro-kinorge
+### Task 13 — Drop Container App URL vestiges from astro-kinorge — DONE
 
-**Goal:** astro-kinorge no longer references `*.azurecontainerapps.io` once kinorge serves from the new AKS hostnames.
+**Done:**
+- `apps/astro-kinorge/wrangler.jsonc` — `env.test.vars.UMBRACO_URL` and `UMBRACO_PUBLIC_URL` swapped from `https://ki-norge-cms.greentree-c9e56a64.norwayeast.azurecontainerapps.io` to `https://cms.test-ki.norge.no`. Prod values were already on `https://cms.ki.norge.no` (set during Task 4).
+- `apps/astro-kinorge/src/middleware.ts` — Container App origin removed from CSP `img-src`, `connect-src`, and `frame-ancestors`. `connect-src` and `img-src` now list both `https://cms.ki.norge.no` and `https://cms.test-ki.norge.no` so the test worker can reach the test CMS without a per-env CSP. HSTS comment "Container Apps already terminates TLS" → "AKS ingress terminates TLS upstream".
+- `apps/astro-kinorge/src/pages/api/health/ready.ts` — fallback URL removed; comment "Used by Container Apps to decide whether to send traffic." deleted. With no fallback, `CMS_URL` is undefined if neither env var is set and the fetch fails fast — which is the right failure mode for a readiness probe (better to 503 than to silently hit a stale URL).
+- `apps/astro-kinorge/src/pages/api/status-checks.ts` — `FRONTEND_URL` → `https://ki.norge.no`, `CMS_URL` → `https://cms.ki.norge.no`. The standalone `'ki.norge.no (custom domain)'` check (line 56) was removed because `FRONTEND_URL` now points at the same host — keeping it would have been a duplicate.
+- `apps/astro-kinorge/src/pages/robots.txt.ts` — `ki-norge-frontend.greentree-c9e56a64.norwayeast.azurecontainerapps.io` removed from `PROD_HOSTS`. Set is now `{ki.norge.no, www.ki.norge.no}`.
+- **Bonus cleanup not in the plan:** `apps/astro-kinorge/src/styles/global.css:68-69` — the external-link icon CSS selector excluded both `[href*="ki.norge.no"]` and `[href*="greentree-c9e56a64"]` so internal Container App links wouldn't get the `↗` glyph. With `cms.ki.norge.no` and `cms.test-ki.norge.no` both matched by the existing `ki.norge.no` substring check, the second `:not(...)` was a pure vestige — removed.
+- **Verification:** `pnpm --filter astro-kinorge build` clean. `grep -rn "azurecontainerapps\|greentree-c9e56a64" apps/astro-kinorge/` returns only the (gitignored) `apps/astro-kinorge/.dev.vars` — see deferral.
 
-**Sub-steps:**
-1. **`apps/astro-kinorge/wrangler.jsonc`** — replace `test.UMBRACO_URL` / `UMBRACO_PUBLIC_URL` with `https://cms.test-ki.norge.no` (the new test CMS hostname from Task 12).
-2. **`apps/astro-kinorge/src/middleware.ts`** — drop `ki-norge-cms.greentree-c9e56a64.norwayeast.azurecontainerapps.io` from CSP `img-src`, `connect-src`, `frame-ancestors`. Update the "Container Apps already terminates TLS" comment to reference the AKS ingress.
-3. **`apps/astro-kinorge/src/pages/api/health/ready.ts`** — drop the `azurecontainerapps.io` fallback URL; drop the "Used by Container Apps" comment.
-4. **`apps/astro-kinorge/src/pages/api/status-checks.ts`** — point `FRONTEND_URL` and `CMS_URL` at the new public hostnames (or drop the file if the new model handles status differently).
-5. **`apps/astro-kinorge/src/pages/robots.txt.ts`** — drop `ki-norge-frontend.greentree-c9e56a64.norwayeast.azurecontainerapps.io` from `PROD_HOSTS`.
+**Conscious deferrals (not Task 13 scope):**
+- `apps/astro-kinorge/.dev.vars` still has the Container App URL for `UMBRACO_URL`/`UMBRACO_PUBLIC_URL`. The file is gitignored and local-dev-only; whoever runs `astro-kinorge` locally can swap it to `https://cms.test-ki.norge.no` (or any reachable CMS) themselves once that environment is up. Not a tracked file.
+- **Sequence note (still applies):** The Container App `ki-norge-cms.greentree-c9e56a64...` and `ki-norge-frontend.greentree-c9e56a64...` should not be torn down until DNS for `cms.test-ki.norge.no` / `cms.ki.norge.no` resolves to the AKS ingress and traffic has cut over (per Task 12 deploy follow-ups). Decommission the old Container Apps after that.
 
-**Watch-outs:**
-- Sequence after Task 12 cutover — these URLs are still referenced by clients pointing at the old Container App until traffic switches.
+**Files changed:**
+- `apps/astro-kinorge/wrangler.jsonc` (test-env UMBRACO_URL / UMBRACO_PUBLIC_URL)
+- `apps/astro-kinorge/src/middleware.ts` (CSP + HSTS comment)
+- `apps/astro-kinorge/src/pages/api/health/ready.ts` (CMS_URL fallback + comment)
+- `apps/astro-kinorge/src/pages/api/status-checks.ts` (FRONTEND_URL, CMS_URL, dropped duplicate custom-domain check)
+- `apps/astro-kinorge/src/pages/robots.txt.ts` (PROD_HOSTS)
+- `apps/astro-kinorge/src/styles/global.css` (external-link selector)
 
 ---
 
@@ -449,7 +458,7 @@ Task 2 (done) ─┼─→ Task 3 (done) ─┬─→ Task 4 ─┬─→ Task 7
                                   ├─→ Task 5  (independent of 4 but works best after)
                                   │
                                   └─→ Task 6 (done) ─→ Task 9 (done) ─┬─→ Task 10 (done) ─┐
-                                                                       │                   ├─→ Task 12 (done) ─→ Task 13
+                                                                       │                   ├─→ Task 12 (done) ─→ Task 13 (done)
                                                                        └─→ Task 11 (done) ─┘
                                                                                            │
                                                                                            └─→ (CMS hosting parity complete)
@@ -499,13 +508,14 @@ cd apps/astro-infoportal && pnpm test:e2e   # after Task 5
 
 ## Where to pick up next
 
-With Tasks 4–7 and 9–12 done, both frontend and .NET reuse have shared packages, umbraco-kinorge is structurally ready for AKS+SQLite hosting, and the kustomize/Terraform/CI scaffolding for kinorge deploy is in place. Remaining work:
+With Tasks 4–7 and 9–13 done, both frontend and .NET reuse have shared packages, umbraco-kinorge is structurally ready for AKS+SQLite hosting, the kustomize/Terraform/CI scaffolding for kinorge deploy is in place, and astro-kinorge no longer references the old Container App hostnames. Remaining work:
 - **Task 12 deploy-side follow-ups** (not code changes — coordinate with whoever owns ki Azure infra):
   - Apply `kinorge-media-sa-{test,prod}` Terraform; backfill the realized SA hostnames into the `syncroot/kinorge-{test,prod}/kustomization.yaml` placeholders (`kinorgemedia{test,prod}XXXX`).
   - Provision umbraco-kinorge UAMI per env, federate to the `umbraco-kinorge` SA in the `product-kinorge` namespace, set `umbraco_sp_object_id` in the SA tfvars, replace the `${UMBRACO_KINORGE_*}` placeholders in `syncroot/base/umbraco-kinorge/serviceaccount.yaml`.
   - Create `product-kinorge` namespace in both AKS clusters; subscribe Flux to the new `kinorge/syncroot:kinorge-{test,prod}` artifacts.
   - Add Cloudflare DNS records for `cms.ki.norge.no` and `cms.test-ki.norge.no` pointing at the AKS ingress.
   - Register the umbraco-kinorge backoffice Entra app in the ki tenant; drop `MicrosoftEntraId--{ClientId,ClientSecret,Authority}` secrets into the per-env AKV provisioned by the Vault CRD.
-- **Task 13** (frontend Container-App URL cleanup) sequences after Task 12 cutover so the old hosts stay reachable during traffic switch.
+- **Decommission the old Container Apps** (`ki-norge-cms.greentree-c9e56a64...`, `ki-norge-frontend.greentree-c9e56a64...`, `kinorgestorage` SA holding Litestream blobs) after AKS cutover is verified.
+- **Update local `apps/astro-kinorge/.dev.vars`** to point at a reachable CMS once `cms.test-ki.norge.no` is up (gitignored, per-developer concern).
 - **Task 8** (`packages/ui` extraction) is independent of all of the above — share the obvious wins (`AkselIcon.astro` + the 339KB icon map currently duplicated in both apps, `ContactCard.astro`, search primitives) opportunistically.
 - Address Task 5 follow-ups (a11y debt, CI integration) opportunistically.
